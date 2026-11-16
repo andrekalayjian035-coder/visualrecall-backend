@@ -187,3 +187,42 @@ async def upload_capture(
             cursor.close()
         if connection and connection.is_connected():
             connection.close()
+
+@app.delete("/captures")
+def clear_captures():
+    connection = None
+    cursor = None
+
+    try:
+        connection = get_connection()
+        cursor = connection.cursor()
+
+        cursor.execute("DELETE FROM captures")
+        deleted_count = cursor.rowcount
+
+        connection.commit()
+
+        # Delete uploaded image files from the uploads folder
+        for file_path in UPLOAD_DIR.iterdir():
+            if file_path.is_file():
+                file_path.unlink()
+
+        return {
+            "message": "Captures cleared successfully",
+            "deleted_count": deleted_count,
+        }
+
+    except Exception:
+        if connection:
+            connection.rollback()
+
+        raise HTTPException(
+            status_code=500,
+            detail="Could not clear captures",
+        )
+
+    finally:
+        if cursor:
+            cursor.close()
+        if connection and connection.is_connected():
+            connection.close()
