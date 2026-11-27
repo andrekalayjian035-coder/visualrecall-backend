@@ -2,7 +2,7 @@ import os
 
 import mysql.connector
 from dotenv import load_dotenv
-from fastapi import FastAPI, HTTPException, UploadFile, File, Form
+from fastapi import BackgroundTasks, Depends, FastAPI, HTTPException, UploadFile, File, Form
 from fastapi.staticfiles import StaticFiles
 from pathlib import Path
 from uuid import uuid4
@@ -10,10 +10,19 @@ from uuid import uuid4
 
 load_dotenv()
 
-app = FastAPI(title="VisualRecall API")
+import ai_routes  # noqa: E402  (imported after load_dotenv so it sees .env values)
+import ai_store  # noqa: E402
 
-UPLOAD_DIR = Path("uploads")
-UPLOAD_DIR.mkdir(exist_ok=True)
+app = FastAPI(
+    title="VisualRecall API",
+    lifespan=ai_routes.lifespan,
+    dependencies=[Depends(ai_routes.require_api_key)],
+)
+app.include_router(ai_routes.router)
+
+# Set UPLOAD_DIR to a Railway Volume path so photos survive redeploys.
+UPLOAD_DIR = ai_routes.UPLOAD_DIR
+UPLOAD_DIR.mkdir(parents=True, exist_ok=True)
 
 app.mount(
     "/uploads",
@@ -113,11 +122,17 @@ def get_captures():
 
 @app.post("/captures/upload")
 async def upload_capture(
+    background_tasks: BackgroundTasks,
     job_id: int = Form(...),
     technician_id: int = Form(...),
     photo: UploadFile = File(...),
     device_source: str = Form("Android"),
+    captured_at: str | None = Form(None, description="when the photo was taken, ISO 8601; defaults to upload time"),
+    beacon_id: str | None = Form(None, description="strongest BLE beacon ID seen by the phone"),
+    beacon_rssi: int | None = Form(None),
 ):
+    captured_at_value = ai_routes.parse_time(captured_at)
+
     if photo.content_type not in ["image/jpeg", "image/png", "image/webp"]:
         raise HTTPException(
             status_code=400,
@@ -155,23 +170,19 @@ async def upload_capture(
                 captured_at,
                 device_source
             )
-            VALUES (%s, %s, 'photo', %s, NOW(3), %s)
+            VALUES (%s, %s, 'photo', %s, COALESCE(%s, NOW(3)), %s)
             """,
             (
                 job_id,
                 technician_id,
                 media_url,
+                captured_at_value,
                 device_source,
             ),
         )
 
         connection.commit()
-
-        return {
-            "message": "Photo uploaded successfully",
-            "capture_id": cursor.lastrowid,
-            "media_url": media_url,
-        }
+        capture_id = cursor.lastrowid
 
     except Exception:
         if file_path.exists():
@@ -188,6 +199,18 @@ async def upload_capture(
         if connection and connection.is_connected():
             connection.close()
 
+    # Claude tags the photo in the background, so the upload response isn't slowed down.
+    ai_status = ai_routes.schedule_tagging(
+        background_tasks, capture_id, media_url, captured_at_value, beacon_id, beacon_rssi
+    )
+
+    return {
+        "message": "Photo uploaded successfully",
+        "capture_id": capture_id,
+        "media_url": media_url,
+        "ai_status": ai_status,
+    }
+
 @app.delete("/captures")
 def clear_captures():
     connection = None
@@ -199,6 +222,7 @@ def clear_captures():
 
         cursor.execute("DELETE FROM captures")
         deleted_count = cursor.rowcount
+        ai_store.clear_all(cursor)  # AI tags for those photos go too
 
         connection.commit()
 

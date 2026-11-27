@@ -3,3 +3,5 @@ uvicorn[standard]
 mysql-connector-python
 python-dotenv
 python-multipart
+anthropic>=2.14
+pillow
