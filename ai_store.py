@@ -190,6 +190,14 @@ SELECT_CANDIDATE = """SELECT c.capture_id, c.media_url, c.captured_at, a.locatio
 
 
 def search(keywords, location, job_id, since, until, limit):
+    """Full-text search first; if it finds nothing, a plain LIKE search.
+    (MySQL's full-text index skips short/common words and can lag behind
+    after a database restart; LIKE is slower but fine at project scale.)"""
+    return (_fulltext_search(keywords, location, job_id, since, until, limit)
+            or _like_search(keywords, location, job_id, since, until, limit))
+
+
+def _fulltext_search(keywords, location, job_id, since, until, limit):
     q = boolean_query(keywords)
     if not q:
         return []
@@ -201,6 +209,21 @@ def search(keywords, location, job_id, since, until, limit):
                 AND MATCH({FT_COLUMNS}) AGAINST (%s IN BOOLEAN MODE){where}
               ORDER BY score DESC, c.captured_at DESC LIMIT %s"""
     return _run(sql, [q, q, *args, limit], fetch="all")
+
+
+def _like_search(keywords, location, job_id, since, until, limit):
+    words = boolean_query(keywords).replace("*", "").split()
+    if not words:
+        return []
+    text = "LOWER(CONCAT_WS(' ', a.caption, a.objects_text, a.tags, a.visible_text, a.location_label))"
+    score = " + ".join(f"({text} LIKE %s)" for _ in words)  # 1 point per matching word
+    where, args = _filters(location, job_id, since, until)
+    sql = f"""SELECT c.capture_id, c.media_url, c.captured_at, a.location_label, ({score}) AS score
+              FROM capture_ai a JOIN captures c ON c.capture_id = a.capture_id
+              WHERE a.status = 'ready'{where}
+              HAVING score > 0
+              ORDER BY score DESC, c.captured_at DESC LIMIT %s"""
+    return _run(sql, [*(f"%{w}%" for w in words), *args, limit], fetch="all")
 
 
 def recent_ready(location, job_id, since, until, limit):

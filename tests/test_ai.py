@@ -97,6 +97,15 @@ def test_query_finds_the_right_photo(client):
     assert r["used_recent_fallback"] is False
 
 
+def test_like_search_backs_up_fulltext(client, monkeypatch):
+    charger = upload(client, beacon_id="beacon-lab-3")["capture_id"]
+    upload(client, WHITE)
+    monkeypatch.setattr(ai_store, "_fulltext_search", lambda *a: [])  # simulate a stale index
+    r = client.post("/query", json={"question": "Which table had the charger?"}).json()
+    assert r["candidates_considered"][0] == charger
+    assert r["used_recent_fallback"] is False
+
+
 def test_visible_text_is_searchable(client):
     upload(client)
     board = upload(client, WHITE)["capture_id"]
